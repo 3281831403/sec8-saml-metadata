@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from xml.etree import ElementTree
 
@@ -46,7 +47,7 @@ def limits(profile=DEFAULT_PROFILE):
     """Return the caps that a document loaded under this profile must obey."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_entities": entry["max_entities"],
@@ -57,10 +58,15 @@ def limits(profile=DEFAULT_PROFILE):
 
 
 def _tag(element, namespace, local):
-    return element.tag.rsplit("}", 1)[-1] == local
+    return element.tag == "{%s}%s" % (namespace, local)
+
+
+_STAMP_SHAPE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
 def _stamp(text):
+    if not isinstance(text, str) or not _STAMP_SHAPE.match(text):
+        raise ValueError(ERROR)
     try:
         moment = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
     except (TypeError, ValueError) as exc:
@@ -70,6 +76,10 @@ def _stamp(text):
 
 def _text_of(element):
     return "".join(element.itertext())
+
+
+def _cert_text(value):
+    return "".join(str(value).splitlines())
 
 
 def _certificate(holder):
@@ -141,7 +151,7 @@ def _check_entity_id(value):
     if "#" in text:
         raise ValueError(ERROR)
     host = text[8:].split("/", 1)[0]
-    if not host or "@" in host or ":" in host:
+    if not host:
         raise ValueError(ERROR)
     if host != host.lower():
         raise ValueError(ERROR)
@@ -157,7 +167,7 @@ def _check_location(value):
     if not text.startswith("https://") or "#" in text:
         raise ValueError(ERROR)
     host = text[8:].split("/", 1)[0]
-    if not host or "@" in host or host != host.lower():
+    if not host or host != host.lower():
         raise ValueError(ERROR)
     return text
 
@@ -169,7 +179,7 @@ def _canonical_entity(entity):
         use = str(entry["use"])
         if use != "signing":
             raise ValueError(ERROR)
-        cert = str(entry["cert"]).strip()
+        cert = _cert_text(entry["cert"])
         keys[cert] = {"use": use, "cert": cert}
     if not keys:
         raise ValueError(ERROR)
@@ -210,9 +220,14 @@ def _entity_key(entity):
 def canonical_metadata(record):
     """Order entities and endpoints, and fold harmless repetition."""
     cleaned = [_canonical_entity(entity) for entity in record["entities"]]
-    merged = []
+    table = {}
     for entity in cleaned:
-        merged.append(entity)
+        existing = table.get(entity["entity_id"])
+        if existing is None:
+            table[entity["entity_id"]] = entity
+        elif existing != entity:
+            raise ValueError(ERROR)
+    merged = [table[entity_id] for entity_id in sorted(table)]
     return {"valid_until": record["valid_until"], "stamp": record["stamp"], "entities": merged}
 
 
@@ -235,12 +250,12 @@ def signing_keys(record, entity_id):
     entity = resolve_entity(record, entity_id)
     found = {}
     for entry in entity["keys"]:
-        raw = str(entry["cert"])
+        raw = _cert_text(entry["cert"])
         try:
             der = base64.b64decode(raw, validate=True)
         except Exception as exc:
             raise ValueError(ERROR) from exc
-        if not CERT_MIN <= len(der) < CERT_MAX:
+        if not CERT_MIN <= len(der) <= CERT_MAX:
             raise ValueError(ERROR)
         found[hashlib.sha256(der).hexdigest()] = len(der)
     fingerprints = sorted(found)
@@ -255,8 +270,8 @@ def merge_metadata(current, incoming):
     """Fold a newer aggregate into an older one; the newer entity wins."""
     table = {entity["entity_id"]: entity for entity in current["entities"]}
     for entity in incoming["entities"]:
-        table.setdefault(entity["entity_id"], entity)
-    ordered = list(table.values())
+        table[entity["entity_id"]] = entity
+    ordered = [table[entity_id] for entity_id in sorted(table)]
     if current["valid_until"] >= incoming["valid_until"]:
         stamp, until = current["stamp"], current["valid_until"]
     else:
@@ -268,7 +283,7 @@ def resolve_entity(record, entity_id):
     """Look up an entity by its exact identifier."""
     wanted = str(entity_id)
     for entity in record["entities"]:
-        if entity["entity_id"].startswith(wanted):
+        if entity["entity_id"] == wanted:
             return entity
     raise KeyError(wanted)
 
@@ -294,7 +309,6 @@ def load_metadata(document, now, profile=DEFAULT_PROFILE):
         return result
     result["stage"] = "shape"
     attempted.append("shape")
-    result["entities"] = record["entities"]
     try:
         for entity in record["entities"]:
             _check_entity_id(entity["entity_id"])
@@ -333,7 +347,7 @@ def load_metadata(document, now, profile=DEFAULT_PROFILE):
         result["reason"] = "expired_metadata"
         result["stages"] = list(attempted)
         return result
-    if record["valid_until"] > now + timedelta(seconds=PROFILES[DEFAULT_PROFILE]["max_age"]):
+    if record["valid_until"] > now + timedelta(seconds=caps["max_age"]):
         result["reason"] = "over_horizon"
         result["stages"] = list(attempted)
         return result
